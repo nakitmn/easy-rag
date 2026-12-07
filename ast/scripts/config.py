@@ -21,6 +21,7 @@ CLI/API (``--path`` / ``--output`` / ``--index-dir``) при каждом выз
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -60,6 +61,7 @@ class LLMConfig:
     temperature: float
     context_window: int
     preflight_timeout_s: Optional[float] = None  # только enrichment-домен
+    additional_kwargs: Optional[dict] = None  # только enrichment-домен
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,21 @@ def _int(name: str, problems: List[str], minimum: int = 1) -> Optional[int]:
     return value
 
 
+def _json_object(name: str, problems: List[str]) -> Optional[dict]:
+    raw = _str(name, problems)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        problems.append(f"{name}: ожидается корректный JSON-объект")
+        return None
+    if not isinstance(value, dict):
+        problems.append(f"{name}: ожидается JSON-объект")
+        return None
+    return value
+
+
 def _float(
     name: str, problems: List[str], minimum: float, allow_equal: bool
 ) -> Optional[float]:
@@ -176,6 +193,7 @@ def enrichment_llm() -> LLMConfig:
         preflight_timeout_s=_float(
             "RAG_ENRICHMENT_PREFLIGHT_TIMEOUT", problems, 0.0, allow_equal=False
         ),
+        additional_kwargs=_json_object("RAG_ENRICHMENT_ADDITIONAL_KWARGS", problems),
     )
     if problems:
         _raise("LLM «enrichment»", problems)

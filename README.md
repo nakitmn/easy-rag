@@ -27,7 +27,8 @@ query.py → top-k retrieval → LLM-synthesized answer + sources
   processed in batches with a persist after every batch, so interrupted runs resume for free.
 - Embedding: local BAAI/bge-m3 (multilingual — Russian queries match English summaries).
 - LLMs: any OpenAI-compatible endpoint, with separate configuration domains for
-  enrichment and query (defaults are set up for z.ai GLM via the coding endpoint).
+  enrichment and query (the template uses z.ai GLM-4.5-Flash via the standard API
+  for enrichment and GLM via the coding endpoint for query).
 
 ## Repository layout
 
@@ -91,14 +92,30 @@ cp .env.example .env
 ```
 
 The root `.env` is the single configuration point — it is read and validated exclusively
-by `ast/scripts/config.py`; there are no tunable defaults in the code. The only values
-you must provide are the API keys `RAG_ENRICHMENT_API_KEY` / `RAG_QUERY_API_KEY` (a z.ai
-GLM Coding Plan key by default; the coding endpoint `https://api.z.ai/api/coding/paas/v4`
-is already the default base URL). Everything else ships with working defaults — see
-`.env.example` for the full list of variables and their meaning.
+by `ast/scripts/config.py`; there are no tunable defaults in the code. Set
+`RAG_ENRICHMENT_API_KEY` for the standard z.ai API and `RAG_QUERY_API_KEY` for the
+configured query endpoint. The template uses GLM-4.5-Flash for enrichment, a
+16,384-token client context, one worker, and batches of 25 files. See `.env.example`
+for the full list of variables and their meaning.
 
 Notes:
 
+- `RAG_ENRICHMENT_ADDITIONAL_KWARGS` is a required JSON object of extra OpenAI
+  request arguments. The template sets
+  `{"extra_body":{"thinking":{"type":"disabled"}}}` for GLM-4.5-Flash;
+  use `{}` for a provider that does not support this option. Start with
+  `RAG_NUM_WORKERS=1` to limit concurrent enrichment requests.
+  Code chunks plus prompt and metadata must fit in the server context; the character
+  limit `RAG_CHUNK_MAX_CHARS` is not a token limit. The whole-file setting of 400,000
+  characters can exceed a 16K context on large generated or vendor files. Adjust
+  AST chunking or the corpus before expanding a small test to an entire project.
+  To regenerate enrichment after
+  changing the LLM or prompts, use a new `--index-dir` or deliberately rebuild with
+  `--reset`: the current index profile does not track those changes.
+- For local Ollama enrichment, set its `/v1` base URL, model name and a nonempty
+  placeholder key. Use provider-supported additional request arguments (for example,
+  `{"reasoning_effort":"none"}` on compatible Ollama models). Configure Ollama's
+  actual context separately: `RAG_ENRICHMENT_CONTEXT_WINDOW` is client metadata.
 - Paths are never configured in `.env`: `--path`, `--output` and `--index-dir` are
   required CLI arguments (relative paths resolve against the current working directory;
   absolute paths are recommended).

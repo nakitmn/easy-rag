@@ -75,6 +75,10 @@ def build_llm(
         if resolved_domain == "enrichment"
         else config.query_llm()
     )
+    additional_kwargs = {
+        **(cfg.additional_kwargs or {}),
+        **(kwargs.pop("additional_kwargs", None) or {}),
+    }
 
     return OpenAILike(
         model=model or cfg.model,
@@ -85,6 +89,7 @@ def build_llm(
         # qwen/GLM отвечают только через /chat/completions — маршрутизируем
         # .complete() через chat API.
         is_chat_model=is_chat_model,
+        additional_kwargs=additional_kwargs,
         **kwargs,
     )
 
