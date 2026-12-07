@@ -35,11 +35,15 @@ query.py → top-k retrieval → LLM-synthesized answer + sources
 ast/scripts/            AST chunking + indexing + query domain
   config.py             single point of configuration (reads/validates the root .env)
   ast_llamaindex.py     step 1: AST chunking + enrichment
+  enrichment_prompts.py editable summary and keyword prompt templates
   build_index.py        step 2: ingest → persistent vector index (incremental)
   query.py              step 2: question → top-k chunks → LLM answer
   llm_provider.py       per-domain LLM factory (enrichment / query)
 requirements.txt
 ```
+
+Edit enrichment prompts in `ast/scripts/enrichment_prompts.py`. Preserve
+`{context_str}` in both templates and `{keywords}` in the keyword template.
 
 Vector indexes are **owned by the client project**: you pass `--index-dir` on every
 call, and the RAG repository hosts no indexes itself. Each index directory carries a
