@@ -98,9 +98,23 @@ Notes:
 - Paths are never configured in `.env`: `--path`, `--output` and `--index-dir` are
   required CLI arguments (relative paths resolve against the current working directory;
   absolute paths are recommended).
-- `RAG_EMBED_DEVICE=auto` autodetects Apple MPS and otherwise falls back to CPU.
-  With an NVIDIA GPU, install a CUDA-enabled torch build (see pytorch.org) and set
-  `RAG_EMBED_DEVICE=cuda` for faster embedding.
+- `RAG_EMBED_DEVICE=auto` selects CUDA first, then Apple MPS, then CPU.
+  For an NVIDIA GPU on Windows, install the CUDA build into the same virtual environment
+  after installing `requirements.txt` (requires a compatible NVIDIA driver):
+
+  ```powershell
+  .venv\Scripts\python.exe -m pip install "torch==2.14.1+cu130" --index-url https://download.pytorch.org/whl/cu130
+  ```
+
+  Set `RAG_EMBED_DEVICE=cuda` in `.env` to require GPU embedding explicitly.
+  `RAG_EMBED_DTYPE` is required: `float32`, `float16`, or `bfloat16`.
+  The template uses `float32`; for an RTX 3070 with 8 GB VRAM, use
+  `RAG_EMBED_DTYPE=float16`, `RAG_EMBED_BATCH_SIZE=1`, and
+  `RAG_EMBED_MAX_LENGTH=8192`. Half precision is applied when loading model weights,
+  before moving them to the GPU, and reduces their memory footprint. It can introduce
+  small numerical differences in embeddings. Increase the batch only if memory permits.
+  GPU embedding accelerates both indexing and query embedding. Summary and keyword
+  extraction still use the configured LLM endpoint.
 
 ### 3. Verify
 

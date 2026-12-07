@@ -131,6 +131,8 @@ def _resolve_embed_device() -> str:
         return device
     import torch
 
+    if torch.cuda.is_available():
+        return "cuda"
     return "mps" if torch.backends.mps.is_available() else "cpu"
 
 
@@ -150,6 +152,7 @@ def build_embed_model(
     return HuggingFaceEmbedding(
         model_name=model_name or ec.model,
         device=device or _resolve_embed_device(),
+        model_kwargs={"torch_dtype": ec.dtype},
         max_length=max_length or ec.max_length,
         embed_batch_size=batch_size or ec.batch_size,
     )
@@ -318,7 +321,10 @@ def build_index(
             )
 
     t0 = time.perf_counter()
-    print(f"🧠 Embedding: {ec.model} (device={_resolve_embed_device()}, max_length={ec.max_length})")
+    print(
+        f"🧠 Embedding: {ec.model} (device={_resolve_embed_device()}, "
+        f"dtype={ec.dtype}, max_length={ec.max_length})"
+    )
     embed_model = build_embed_model()
     Settings.embed_model = embed_model  # для insert_nodes и ретривера
 

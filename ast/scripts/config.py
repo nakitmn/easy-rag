@@ -74,7 +74,8 @@ class ChunkingConfig:
 @dataclass(frozen=True)
 class EmbedConfig:
     model: str
-    device: str  # "auto" = авторедетект mps/cpu в build_index
+    device: str  # "auto" = авторедетект cuda/mps/cpu в build_index
+    dtype: str
     max_length: int
     batch_size: int
 
@@ -215,9 +216,14 @@ def embed() -> EmbedConfig:
     cfg = EmbedConfig(
         model=_str("RAG_EMBED_MODEL", problems),
         device=_str("RAG_EMBED_DEVICE", problems),
+        dtype=_str("RAG_EMBED_DTYPE", problems),
         max_length=_int("RAG_EMBED_MAX_LENGTH", problems),
         batch_size=_int("RAG_EMBED_BATCH_SIZE", problems),
     )
+    if cfg.dtype is not None and cfg.dtype not in {"float32", "float16", "bfloat16"}:
+        problems.append(
+            "RAG_EMBED_DTYPE: ожидается float32, float16 или bfloat16"
+        )
     if problems:
         _raise("embedding", problems)
     return cfg

@@ -6,6 +6,8 @@
 llama-index-core==0.14.23
 llama-index-llms-openai-like==0.7.2
 llama-index-embeddings-huggingface==0.8.0
+# Для NVIDIA установи CUDA-сборку этой версии отдельно (см. README).
+torch==2.14.1
 tree-sitter==0.26.0
 tree-sitter-c-sharp==0.23.5
 python-dotenv==1.2.2
