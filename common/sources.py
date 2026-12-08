@@ -10,6 +10,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+class SourceIdentityError(ValueError):
+    """Ambiguous identities invalidate the whole scan before any upserts."""
+
+
+def _require_same_file(first: Path | str, second: Path | str, kind: str) -> None:
+    try:
+        same = os.path.samefile(first, second)
+    except OSError as exc:
+        raise SourceIdentityError(f"Cannot verify canonical {kind} identity: {first}, {second}: {exc}") from exc
+    if not same:
+        # Do not let the ordinary partial-scan handler publish either candidate.
+        raise SourceIdentityError(f"Canonical {kind} collision: {first}, {second}")
+
+
 def canonical(path: Path | str) -> str:
     value = str(path)
     if os.name == "nt":
@@ -81,8 +95,7 @@ def scan_sources(roots: list[Path], extensions: set[str], exclusions: list[str],
             source = saved.setdefault(source_id, {"canonical": root_key, "aliases": []})
             if source_id in walked:
                 # Detect possible Windows case-sensitive collisions, not aliases.
-                if not os.path.samefile(root, source["display"]):
-                    raise OSError(f"Canonical root collision: {root}")
+                _require_same_file(root, source["display"], "root")
             source.update(display=str(root), active=True)
             if alias not in source["aliases"]:
                 source["aliases"].append(alias)
@@ -108,8 +121,8 @@ def scan_sources(roots: list[Path], extensions: set[str], exclusions: list[str],
                                     resolved = path.resolve(strict=True)
                                     key = canonical(resolved)
                                     old = result.files.get(key)
-                                    if old is not None and not os.path.samefile(old.path, resolved):
-                                        raise OSError(f"Canonical file collision: {resolved}")
+                                    if old is not None:
+                                        _require_same_file(old.path, resolved, "file")
                                     result.files.setdefault(key, Observation(resolved)).owners.add(source_id)
                             except OSError as exc:
                                 result.errors.append(f"{entry.path}: {exc}")

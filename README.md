@@ -259,6 +259,8 @@ text remain distinct. Root junctions are resolved; nested links/junctions are
 skipped with an error that disables prune. Configure their targets as explicit
 roots. Hardlinks and unresolved drive mappings are not merged. Case-sensitive
 Windows path collisions are rejected when observed together.
+An ambiguous canonical file or root identity aborts the entire scan before any
+document updates, including previously collected candidates; resolve it and retry.
 
 New indexes use ordinary LlamaIndex JSON stores plus `rag_sources.json` (kind,
 structural/embedding signature, sources, canonical paths, owners, text hashes,
@@ -276,6 +278,9 @@ fully prepared in an isolated pipeline before their old nodes are removed throug
 and empty files remove old tails. A read/split/enrichment/embedding failure preserves
 the old version and disables prune for this entire index update; available positive
 changes can still be saved. It does not update the other index.
+The C# sources pipeline initializes enrichment only for the first changed file.
+A common setup failure is cached for that update, preventing repeated endpoint
+preflights for each remaining file; a subsequent update can retry setup.
 
 Prune requires a complete walk and successful reads/preparation for all active
 roots. Missing/inaccessible roots, nested walk/stat/read/decode failures, skipped

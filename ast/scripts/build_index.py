@@ -497,16 +497,24 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
     cc = config.chunking()
     model = embed_model if embed_model is not None else build_embed_model()
     transformations = None
+    setup_error = None
 
     def prepare(doc, embed):
-        nonlocal transformations
+        nonlocal transformations, setup_error
+        if setup_error is not None:
+            raise RuntimeError(f"C# sources setup failed earlier in this update: {setup_error}") from setup_error
         if transformations is None:
-            llm = None
-            if enrich:
-                llm = build_enrichment_llm()
-                _ensure_enrichment_llm_alive(llm)
-            extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords) if enrich else ()
-            transformations = [_build_splitter(".cs"), *extractors, HeaderMetadataTransform(), embed]
+            try:
+                llm = None
+                if enrich:
+                    llm = build_enrichment_llm()
+                    _ensure_enrichment_llm_alive(llm)
+                extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords) if enrich else ()
+                transformations = [_build_splitter(".cs"), *extractors, HeaderMetadataTransform(), embed]
+            except Exception as exc:
+                # This setup is shared by all files, not a per-document retry.
+                setup_error = exc
+                raise
         return IngestionPipeline(transformations=transformations).run(documents=[doc])
 
     def read_document(path):

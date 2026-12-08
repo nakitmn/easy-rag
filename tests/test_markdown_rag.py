@@ -152,6 +152,75 @@ class SplitterTests(OfflineCase):
 
 
 class SourcesAndUpdatesTests(OfflineCase):
+    def test_canonical_file_collision_aborts_before_any_upsert(self):
+        old = self.write("second.md", "previous indexed version")
+        unrelated = self.write("unrelated.md", "old unrelated version")
+        real_canonical, real_scandir = sources.canonical, os.scandir
+        names = {"first.md", "second.md", "third.md"}
+
+        def colliding(path):
+            path = Path(path)
+            if path.parent == self.root and path.name in names:
+                return real_canonical(self.root / "same.md")
+            return real_canonical(path)
+
+        with patch("common.sources.canonical", side_effect=colliding):
+            self.build()
+            before, calls = self.snapshot(), self.embed._calls
+            self.write("first.md", "conflicting new file")
+            self.write("third.md", "third conflicting file")
+            old.write_text("changed second physical file", encoding="utf-8")
+            unrelated.write_text("new unrelated version", encoding="utf-8")
+            for order in (("first.md", "second.md", "third.md"),
+                          ("second.md", "first.md", "third.md")):
+                with self.subTest(order=order):
+                    @contextlib.contextmanager
+                    def ordered_scan(path):
+                        with real_scandir(path) as entries:
+                            entries = list(entries)
+                            if Path(path) == self.root:
+                                priority = {name: i for i, name in enumerate(("unrelated.md", *order))}
+                                entries.sort(key=lambda e: priority[e.name])
+                            yield iter(entries)
+
+                    with patch("common.sources.os.scandir", side_effect=ordered_scan):
+                        with self.assertRaisesRegex(ValueError, "Canonical file collision"):
+                            self.build([self.root, self.root])
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(self.embed._calls, calls)
+                    texts = [d.text for d in self.load().docstore.docs.values() if isinstance(d, Document)]
+                    self.assertIn("previous indexed version", texts)
+                    self.assertIn("old unrelated version", texts)
+
+    def test_canonical_root_collision_aborts_accumulated_observations(self):
+        roots = [self.root / name for name in ("first", "second", "third")]
+        for root in roots:
+            root.mkdir()
+            (root / "auth.md").write_text("previous indexed version" if root == roots[1]
+                                        else "conflicting " + root.name, encoding="utf-8")
+        real_canonical = sources.canonical
+
+        def colliding(path):
+            path = Path(path)
+            for root in roots:
+                if path == root or root in path.parents:
+                    return real_canonical(roots[1] / path.relative_to(root))
+            return real_canonical(path)
+
+        with patch("common.sources.canonical", side_effect=colliding):
+            self.build([roots[1]])
+            before, calls = self.snapshot(), self.embed._calls
+            (roots[1] / "auth.md").write_text("changed old physical file", encoding="utf-8")
+            for order in ((roots[0], roots[1], roots[2], roots[0]),
+                          (roots[1], roots[0], roots[2], roots[1])):
+                with self.subTest(order=order):
+                    with self.assertRaisesRegex(ValueError, "Canonical root collision"):
+                        self.build(list(order))
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(self.embed._calls, calls)
+                    texts = [d.text for d in self.load().docstore.docs.values() if isinstance(d, Document)]
+                    self.assertEqual(texts, ["previous indexed version"])
+
     def test_overlap_external_aliases_and_noop_owners(self):
         path = self.write("nested/A.MD")
         outside = self.tmp / "external"
@@ -450,6 +519,65 @@ class CodeAndQueryTests(OfflineCase):
             stats = code.build_sources_index([self.csroot], self.csidx, exclusions=[],
                                             enrich=True, embed_model=self.embed)
         self.assertEqual(stats["skipped"], 1)
+
+    def test_enrichment_setup_outage_is_cached_and_preserves_old_data(self):
+        files = [self.cs]
+        for i in range(11):
+            path = self.csroot / f"Auth{i}.cs"
+            path.write_text(f"class Auth{i} {{}}", encoding="utf-8")
+            files.append(path)
+        gone = self.csroot / "Gone.cs"
+        gone.write_text("class Gone {}", encoding="utf-8")
+
+        def build():
+            return code.build_sources_index([self.csroot], self.csidx, exclusions=[],
+                                            enrich=True, embed_model=self.embed)
+
+        with patch.object(code, "build_enrichment_llm", return_value=object()) as factory, \
+                patch.object(code, "_ensure_enrichment_llm_alive") as preflight, \
+                patch.object(code, "_build_extractors", return_value=()):
+            self.assertEqual(build()["processed"], 13)
+            factory.reset_mock()
+            preflight.reset_mock()
+            self.assertEqual(build()["skipped"], 13)
+            factory.assert_not_called()
+            preflight.assert_not_called()
+
+        before, calls = self.snapshot(self.csidx), self.embed._calls
+        for i, path in enumerate(files):
+            path.write_text(f"class Changed{i} {{}}", encoding="utf-8")
+        gone.unlink()
+        with patch.object(code, "build_enrichment_llm", return_value=object()) as factory, \
+                patch.object(code, "_ensure_enrichment_llm_alive",
+                             side_effect=code.LLMConfigError("injected endpoint unavailable")) as preflight:
+            stats = build()
+        factory.assert_called_once()
+        preflight.assert_called_once()
+        self.assertFalse(stats["complete"])
+        self.assertTrue(stats["prune_skipped"])
+        self.assertEqual(stats["processed"], 0)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertEqual(len(stats["errors"]), 12)
+        self.assertTrue(all("injected endpoint unavailable" in err for err in stats["errors"]))
+        self.assertEqual(self.embed._calls, calls)
+        after = self.snapshot(self.csidx)
+        for name in before.keys() - {indexing.MANIFEST}:
+            self.assertEqual(after[name], before[name], name)
+        index = self.load(self.csidx, "code")
+        self.assertEqual(len(self.manifest(self.csidx)["documents"]), 13)
+        texts = [d.text for d in index.docstore.docs.values() if isinstance(d, Document)]
+        self.assertIn("class Gone {}", texts)
+        self.assertFalse(any("Changed" in text for text in texts))
+        # A later run retries common setup once and can publish the replacements.
+        with patch.object(code, "build_enrichment_llm", return_value=object()) as factory, \
+                patch.object(code, "_ensure_enrichment_llm_alive") as preflight, \
+                patch.object(code, "_build_extractors", return_value=()):
+            recovered = build()
+        factory.assert_called_once()
+        preflight.assert_called_once()
+        self.assertTrue(recovered["complete"])
+        self.assertEqual(recovered["processed"], 12)
+        self.assertEqual(recovered["deleted"], 1)
 
     def test_auth_query_docs_first_numbered_raw_and_analyze_stub(self):
         self.build_both()
