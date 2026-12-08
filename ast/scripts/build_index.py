@@ -58,6 +58,9 @@ from llama_index.core.ingestion import DocstoreStrategy, IngestionPipeline
 from llama_index.core.schema import BaseNode, Document, TransformComponent
 
 import config
+from common.indexing import MANIFEST, MARKER, delete_document, update_index
+from common.sources import scan_sources
+from common.embedding import signature as embedding_signature
 from ast_llamaindex import (
     EXCLUDE_DIRS,
     SUPPORTED_LANGUAGES,
@@ -125,37 +128,7 @@ def _resolve_saved_root(index_dir: Path, raw: str) -> Path:
 
 # --- Embedding ----------------------------------------------------------------
 
-def _resolve_embed_device() -> str:
-    device = config.embed().device
-    if device != "auto":
-        return device
-    import torch
-
-    if torch.cuda.is_available():
-        return "cuda"
-    return "mps" if torch.backends.mps.is_available() else "cpu"
-
-
-def build_embed_model(
-    model_name: Optional[str] = None,
-    device: Optional[str] = None,
-    max_length: Optional[int] = None,
-    batch_size: Optional[int] = None,
-):
-    """Локальная embedding-модель (BAAI/bge-m3 — мультиязычная RU↔EN).
-
-    Параметры = None → значения из ``config.embed()`` (RAG_EMBED_* в .env).
-    """
-    from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-
-    ec = config.embed()
-    return HuggingFaceEmbedding(
-        model_name=model_name or ec.model,
-        device=device or _resolve_embed_device(),
-        model_kwargs={"torch_dtype": ec.dtype},
-        max_length=max_length or ec.max_length,
-        embed_batch_size=batch_size or ec.batch_size,
-    )
+from common.embedding import _resolve_embed_device, build_embed_model
 
 
 def _ensure_enrichment_llm_alive(llm) -> None:
@@ -234,16 +207,13 @@ class HeaderMetadataTransform(TransformComponent):
 def _load_or_create_index(
     sc: StorageContext, persist_dir: Path, embed_model
 ) -> VectorStoreIndex:
-    """Релоад переиспользует уже созданный index_struct; пустой/битый — новый.
+    """Релоад переиспользует уже созданный index_struct; только новый — пустой.
 
     IngestionPipeline с vector_store= не регистрирует index_struct в
     index_store, поэтому ``load_index_from_storage`` без этого паттерна падает.
     """
     if (persist_dir / "index_store.json").exists():
-        try:
-            return load_index_from_storage(sc)
-        except (ValueError, FileNotFoundError):
-            pass
+        return load_index_from_storage(sc, embed_model=embed_model)
     return VectorStoreIndex(nodes=[], storage_context=sc, embed_model=embed_model)
 
 
@@ -289,6 +259,11 @@ def build_index(
 
     profile = ("enrich" if enrich else "plain") + f":{ec.model}"
     persist_dir = Path(index_dir)
+    if (persist_dir / MANIFEST).exists() or (persist_dir / MARKER).exists():
+        raise ValueError("Sources index/unfinished write cannot be updated with --path; use sources mode or a new directory")
+    if (not reset and persist_dir.exists() and any(persist_dir.iterdir()) and
+            not (persist_dir / "index_store.json").is_file()):
+        raise ValueError("Unknown/incomplete legacy storage; use a new directory")
     meta = _read_meta(persist_dir)
     if reset and persist_dir.exists():
         shutil.rmtree(persist_dir)
@@ -342,13 +317,24 @@ def build_index(
     index = _load_or_create_index(sc, persist_dir, embed_model)
 
     print(f"📂 Загрузка файлов из {code_path}...")
-    reader = SimpleDirectoryReader(
-        input_dir=str(code_path),
-        recursive=True,
-        exclude=EXCLUDE_DIRS,
-        required_exts=list(SUPPORTED_LANGUAGES.keys()),
-    )
-    documents = reader.load_data()
+    legacy_scan = None
+    if prune:
+        legacy_scan = scan_sources([Path(code_path)], set(SUPPORTED_LANGUAGES),
+                                   [pattern.split("/")[1] for pattern in EXCLUDE_DIRS])
+        documents = []
+        for observation in legacy_scan.files.values():
+            try:
+                documents.extend(SimpleDirectoryReader(
+                    input_files=[str(observation.path)], errors="strict", raise_on_error=True
+                ).load_data())
+            except Exception as exc:
+                legacy_scan.errors.append(f"Read {observation.path}: {exc}")
+    else:
+        reader = SimpleDirectoryReader(
+            input_dir=str(code_path), recursive=True, exclude=EXCLUDE_DIRS,
+            required_exts=list(SUPPORTED_LANGUAGES.keys()),
+        )
+        documents = reader.load_data()
     if max_files is not None:
         documents = documents[:max_files]
     _normalize_documents(documents, Path(code_path), enrich, ec.model)
@@ -357,21 +343,6 @@ def build_index(
     hashes_before = {
         d.id_: sc.docstore.get_document_hash(d.id_) for d in documents
     }
-
-    if prune:
-        doc_ids_now = {d.id_ for d in documents}
-        stored_doc_ids = {
-            n.id_ for n in sc.docstore.docs.values() if isinstance(n, Document)
-        }
-        doomed = stored_doc_ids - doc_ids_now
-        if doomed:
-            print(
-                f"⚠️  --prune: из индекса будет УДАЛЕНО {len(doomed)} документов, "
-                f"отсутствующих в текущем прогоне ({len(documents)} загружено)."
-            )
-            for doc_id in sorted(doomed):
-                sc.docstore.delete_ref_doc(doc_id, raise_error=False)
-                sc.vector_store.delete(doc_id)
 
     header_transform = HeaderMetadataTransform()
     splitters = {ext: _build_splitter(ext) for ext in SUPPORTED_LANGUAGES}
@@ -470,6 +441,19 @@ def build_index(
 
     # Финальный безусловный персист: флашит --prune-удаления и удаления
     # упавших документов, когда все батчи оказались no-op (персист по условию).
+    prune_skipped = bool(prune and (max_files is not None or not legacy_scan.complete or failed))
+    if prune_skipped:
+        print("Prune skipped: limited/incomplete scan or preparation failure")
+        for error in legacy_scan.errors:
+            print(f"ERROR: {error}")
+    elif prune:
+        doc_ids_now = {d.id_ for d in documents}
+        stored_doc_ids = {
+            n.id_ for n in sc.docstore.docs.values() if isinstance(n, Document)
+        }
+        for doc_id in sorted(stored_doc_ids - doc_ids_now):
+            delete_document(index, doc_id)
+
     sc.persist(persist_dir=str(persist_dir))
     _write_meta(persist_dir, Path(code_path).resolve(), profile)
 
@@ -482,6 +466,8 @@ def build_index(
         and sc.docstore.get_document_hash(d.id_) != hashes_before[d.id_]
     }
     stats = {
+        "complete": not failed and not prune_skipped,
+        "prune_skipped": prune_skipped,
         "files_loaded": len(documents),
         "files_processed": len(processed_ids),
         "files_skipped": len(documents) - len(processed_ids) - len(failed),
@@ -504,6 +490,37 @@ def build_index(
     for k, v in stats.items():
         print(f"   {k}: {v}")
     return stats
+
+
+def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
+                        max_files=None, batch_size=None, embed_model=None):
+    cc = config.chunking()
+    model = embed_model if embed_model is not None else build_embed_model()
+    transformations = None
+
+    def prepare(doc, embed):
+        nonlocal transformations
+        if transformations is None:
+            llm = None
+            if enrich:
+                llm = build_enrichment_llm()
+                _ensure_enrichment_llm_alive(llm)
+            extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords) if enrich else ()
+            transformations = [_build_splitter(".cs"), *extractors, HeaderMetadataTransform(), embed]
+        return IngestionPipeline(transformations=transformations).run(documents=[doc])
+
+    def read_document(path):
+        return SimpleDirectoryReader(input_files=[str(path)], errors="strict",
+                                     raise_on_error=True).load_data()[0]
+
+    return update_index(
+        kind="code", roots=sources, exclusions=exclusions, index_dir=index_dir,
+        signature={"identity": 1, "splitter": "csharp-v1", "max_chars": cc.chunk_max_chars,
+                   "enrich": enrich, "embedding": embedding_signature()},
+        embed_model=model, prepare=prepare, read_document=read_document,
+        batch_size=cc.batch_size if batch_size is None else batch_size,
+        max_files=cc.max_files if max_files is None else max_files,
+    )
 
 
 if __name__ == "__main__":
@@ -533,7 +550,8 @@ if __name__ == "__main__":
               python build_index.py --path ./src --index-dir ~/.rag/myproject --prune
         """),
     )
-    parser.add_argument("--path", type=Path, required=True,
+    parser.add_argument("--source", type=Path, action="append", help="repeatable sources override")
+    parser.add_argument("--path", type=Path,
                         help="папка с исходниками (обязательный)")
     parser.add_argument("--index-dir", type=Path, required=True,
                         help="каталог индекса (обязательный)")
@@ -553,7 +571,18 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     try:
-        build_index(
+        if args.path is not None and args.source is not None:
+            parser.error("--path and --source cannot be combined")
+        if args.path is None:
+            if args.reset or args.switch_root or args.prune:
+                parser.error("--reset/--switch-root/--prune belong to legacy --path; sources updates prune safely automatically")
+            sources_cfg = config.sources("code", args.source)
+            result = build_sources_index(sources_cfg.roots, args.index_dir,
+                                         exclusions=sources_cfg.exclude_names,
+                                         enrich=not args.no_enrich, max_files=args.max_files,
+                                         batch_size=args.batch_size)
+            sys.exit(0 if result["complete"] else 1)
+        result = build_index(
             code_path=args.path,
             index_dir=args.index_dir,
             enrich=not args.no_enrich,
@@ -563,5 +592,6 @@ if __name__ == "__main__":
             reset=args.reset,
             switch_root=args.switch_root,
         )
-    except config.ConfigError as e:
+        sys.exit(0 if result["complete"] else 1)
+    except (config.ConfigError, ValueError, OSError, RuntimeError) as e:
         sys.exit(str(e))

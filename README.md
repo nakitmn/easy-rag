@@ -1,6 +1,8 @@
-# RAG — Semantic Code Search for C# Codebases
+# RAG — Semantic Search for C# and Markdown
 
-Local Python tool for semantic search over any C# codebase.
+Local Python tool for semantic search over C# codebases and Markdown documentation.
+Documentation lives in its own `docs/` module and index; C# stays in `ast/`.
+The root `query.py` prints documentation before code, with optional LLM analysis.
 Ask questions like "how does X work?" and get answers grounded in the actual code:
 retrieval over AST-based chunks enriched with LLM-generated summaries and keywords,
 followed by LLM synthesis of the answer.
@@ -34,12 +36,18 @@ query.py → top-k retrieval → LLM-synthesized answer + sources
 
 ```
 ast/scripts/            AST chunking + indexing + query domain
-  config.py             single point of configuration (reads/validates the root .env)
+  config.py             compatibility shim for common/config.py
   ast_llamaindex.py     step 1: AST chunking + enrichment
   enrichment_prompts.py editable summary and keyword prompt templates
   build_index.py        step 2: ingest → persistent vector index (incremental)
   query.py              step 2: question → top-k chunks → LLM answer
   llm_provider.py       per-domain LLM factory (enrichment / query)
+docs/scripts/           independent Markdown domain (no enrichment)
+  markdown_splitter.py  heading/fence context and exact source spans
+  build_index.py        independent incremental Markdown index
+common/                 config, sources, embedding, indexing, search
+query.py                docs + code retrieval, raw by default; optional --analyze
+tests/                  offline unittest fixtures and deterministic model stubs
 requirements.txt
 ```
 
@@ -47,7 +55,7 @@ Edit enrichment prompts in `ast/scripts/enrichment_prompts.py`. Preserve
 `{context_str}` in both templates and `{keywords}` in the keyword template.
 
 Vector indexes are **owned by the client project**: you pass `--index-dir` on every
-call, and the RAG repository hosts no indexes itself. Each index directory carries a
+call, and the RAG repository hosts no indexes itself. Each legacy index directory carries a
 `rag_meta.json` with its corpus root (stored relative to the index directory, so the
 file is identical on every machine) and profile (`enrich|plain:<embed_model>`).
 
@@ -92,7 +100,9 @@ cp .env.example .env
 ```
 
 The root `.env` is the single configuration point — it is read and validated exclusively
-by `ast/scripts/config.py`; there are no tunable defaults in the code. Set
+by `common/config.py` (`ast/scripts/config.py` remains a compatibility entry point);
+there are no tunable defaults in the code. Groups are lazy: raw queries and docs
+builds do not validate LLM settings; legacy `--path` needs no new sources/docs keys. Set
 `RAG_ENRICHMENT_API_KEY` for the standard z.ai API and `RAG_QUERY_API_KEY` for the
 configured query endpoint. The template uses GLM-4.5-Flash for enrichment, a
 16,384-token client context, one worker, and batches of 25 files. See `.env.example`
@@ -117,9 +127,9 @@ Notes:
   placeholder key. Use provider-supported additional request arguments (for example,
   `{"reasoning_effort":"none"}` on compatible Ollama models). Configure Ollama's
   actual context separately: `RAG_ENRICHMENT_CONTEXT_WINDOW` is client metadata.
-- Paths are never configured in `.env`: `--path`, `--output` and `--index-dir` are
-  required CLI arguments (relative paths resolve against the current working directory;
-  absolute paths are recommended).
+- New sources mode reads independent `RAG_CODE_SOURCES` / `RAG_DOCS_SOURCES` JSON
+  arrays from `.env`. Legacy `--path`, JSONL `--output` and every `--index-dir`
+  remain CLI arguments. CLI paths resolve against CWD; env paths against RAG's root.
 - `RAG_EMBED_DEVICE=auto` selects CUDA first, then Apple MPS, then CPU.
   For an NVIDIA GPU on Windows, install the CUDA build into the same virtual environment
   after installing `requirements.txt` (requires a compatible NVIDIA driver):
@@ -149,14 +159,14 @@ Notes:
 .venv/bin/python ast/scripts/llm_provider.py --domain query
 ```
 
-## Building the index
+## Building a legacy C# index
 
 ```bash
 # full corpus, enriched (production build; the index lives in the client project)
 .venv/bin/python ast/scripts/build_index.py \
   --path /path/to/your/csharp/project --index-dir /path/to/your/project/.rag
 
-# quick offline chunking test, no LLM required
+# no enrichment LLM; still loads/runs the embedding model
 .venv/bin/python ast/scripts/build_index.py \
   --path /path/to/your/csharp/project --index-dir <scratch> --no-enrich
 ```
@@ -173,7 +183,7 @@ Notes:
 - Rough speed with enrichment: a corpus of ~1,750 files takes about 2–3 hours
   (measured on an Apple M1 Max).
 
-### Sharing an index via git
+### Sharing a legacy index via git
 
 The index is portable and can be committed to the client project's repository:
 
@@ -191,7 +201,7 @@ The index is portable and can be committed to the client project's repository:
   --path /path/to/your/csharp/project --index-dir /path/to/your/project/.rag
 ```
 
-## Querying
+## Legacy C# querying
 
 ```bash
 .venv/bin/python ast/scripts/query.py \
@@ -204,6 +214,151 @@ The index is portable and can be committed to the client project's repository:
 If the current `RAG_EMBED_MODEL` differs from the index profile, the query exits with an
 error before the embedding model loads — follow the hint in the message (override the
 variable or rebuild the index).
+
+## Independent Markdown and code sources
+
+Configure the two independent lists in the root `.env`; the shipped `[]` values
+are placeholders and an empty effective list is an error, never a request to clear:
+
+```dotenv
+RAG_CODE_SOURCES=["D:/Project/Assets/Game","D:/Shared/CSharp"]
+RAG_DOCS_SOURCES=["D:/Project/Documentation","E:/Team Notes"]
+RAG_CODE_EXCLUDE_NAMES=[".*","bin","obj","node_modules","__pycache__","build"]
+RAG_DOCS_EXCLUDE_NAMES=[".*","bin","obj","node_modules","__pycache__","build"]
+RAG_DOCS_CHUNK_MAX_CHARS=6000
+RAG_DOCS_BATCH_SIZE=25
+```
+
+`--source` is repeatable and replaces only its domain's env list. Exclusions are
+fnmatch patterns on individual component names below each root (not gitignore).
+A matching directory excludes its subtree; a matching file excludes that file.
+Windows matching ignores case. The explicitly selected root itself is not excluded.
+`[]` disables exclusions; an empty string or wrong JSON type is invalid.
+
+```powershell
+# Run from this repository; use your own separate index directories.
+.venv/Scripts/python.exe -X utf8 docs/scripts/build_index.py --index-dir D:/Indexes/Project/docs
+.venv/Scripts/python.exe -X utf8 ast/scripts/build_index.py --index-dir D:/Indexes/Project/code --no-enrich
+
+# README.md and all other .md files, recursively, including external folders.
+.venv/Scripts/python.exe -X utf8 docs/scripts/build_index.py --source D:/Project/Docs --source D:/Project/Docs/Guides --source 'E:/Team Notes' --index-dir D:/Indexes/Project/docs
+```
+
+C# sources mode retains the existing AST/extractors/header pipeline and defaults to
+enrichment; `--no-enrich` disables its LLM. Markdown has no enrichment and no
+enrichment switch. `--path` and `--source` cannot be combined. Legacy
+`--reset`/`--switch-root`/`--prune` apply only with `--path`; sources mode prunes
+automatically under the safety rules below. Both domains accept `--max-files N`
+and `--batch-size N`; any max-files limit disables prune, even if not reached,
+and reports an incomplete update with exit 1.
+
+Windows canonical absolute file paths define new document IDs, regardless of
+which root discovers them. Repeated roots and overlap (including nested roots)
+produce one file and one node set, with saved owners. Distinct files with identical
+text remain distinct. Root junctions are resolved; nested links/junctions are
+skipped with an error that disables prune. Configure their targets as explicit
+roots. Hardlinks and unresolved drive mappings are not merged. Case-sensitive
+Windows path collisions are rejected when observed together.
+
+New indexes use ordinary LlamaIndex JSON stores plus `rag_sources.json` (kind,
+structural/embedding signature, sources, canonical paths, owners, text hashes,
+node IDs). There are no generations or snapshots. Sources mode refuses legacy
+storage; `--path` refuses sources storage even with `--reset`. Docs and code kinds
+cannot be mixed. Use distinct, non-nested index directories. Legacy C# IDs/root
+guards and schema v1/v2 indexes remain supported without automatic ID migration.
+New absolute identities are machine/location specific; moving roots requires a
+new sources index. The earlier git-portability instructions apply to legacy only.
+
+Unchanged normalized text skips splitting, enrichment and embedding. Changing
+owners, source order or mtime does not cause re-embedding. Changed documents are
+fully prepared in an isolated pipeline before their old nodes are removed through
+`delete_ref_doc`, including docstore, vector store and index structure. Shortened
+and empty files remove old tails. A read/split/enrichment/embedding failure preserves
+the old version and disables prune for this entire index update; available positive
+changes can still be saved. It does not update the other index.
+
+Prune requires a complete walk and successful reads/preparation for all active
+roots. Missing/inaccessible roots, nested walk/stat/read/decode failures, skipped
+links and limits are explicit errors, never empty-root observations. A stored
+document disappears only if absent from the complete union, every saved owner is
+still active and fully scanned, and its path is still in each owner's current
+included scope. Removing a source or adding an exclusion does **not** prove deletion:
+old hidden records remain searchable with a retention count in the update output.
+Use a new empty index directory for a corpus containing only a changed selection.
+Legacy `--prune` also refuses limited/incomplete walks or failed processing, and
+now deletes through the full index API. Its existing ingestion upsert still has
+the earlier delete-before-preparation limitation; the stronger replacement rule
+belongs to the new sources paths.
+
+An exclusive `.rag-lock` protects new writers and consistent reader loads. A failed
+persist or process crash may leave this marker: the index is unavailable until
+explicit recovery from a user backup or rebuilding in a new directory. No timer
+removes it, and there is no automatic crash rollback/recovery. Writes still persist
+multiple JSON files sequentially. Legacy writers do not use this lock: stop them
+before querying their indexes. Updates return 0 when complete, 1 for incomplete/
+failed work; invalid configuration/CLI is an error. Never treat a partial update as
+a successful cleanup.
+
+Markdown splitting preserves the preamble, ATX H1–H6 and simple Setext heading
+paths, section/part ordinals, file path/name and line/character spans in normalized
+UTF-8 text (BOM removed, CRLF normalized). Headings inside backtick/tilde fences
+are not sections. Short fences stay whole; long blocks split by lines, excessively
+long lines by characters, retaining all source text with repeated fence/info and
+heading context. EOF fences receive a synthetic close. Source overlap is zero;
+synthetic context/wrappers are identified separately by metadata. The character
+budget excludes that added context and does not guarantee an embedding token limit.
+This is not a full CommonMark parser; complex nesting/extensions are unsupported,
+links/tables stay as text, and URLs are never fetched.
+
+Changing the configured embedding model/max_length, identity/splitter version,
+docs budget or C# sources mode/chunk budget requires a new index directory.
+Sources/exclusions may change without that refusal, subject to conservative
+retention above. Automatic invalidation for enrichment prompts/model/kwargs is
+outside this implementation; rebuild in a new directory after such changes.
+
+## Query both indexes
+
+```powershell
+# Raw material by default; an existing legacy C# index also works here.
+.venv/Scripts/python.exe -X utf8 query.py --docs-index-dir D:/Indexes/Project/docs --code-index-dir D:/Indexes/Project/code --top-k 5 'Как устроена авторизация?'
+
+# The same numbered material, followed by the existing optional chat synthesis.
+.venv/Scripts/python.exe -X utf8 query.py --docs-index-dir D:/Indexes/Project/docs --code-index-dir D:/Indexes/Project/code --analyze 'Как устроена авторизация?'
+```
+
+At least one index directory is required. `--top-k K` means up to K from **each**
+index; scores order hits inside each group and are not compared across domains.
+Docs print first, code second, with one numbering sequence. The output includes
+file/heading/line spans for docs, summary/keywords for code and available text up to
+`RAG_SOURCE_MAX_CHARS` per chunk, with explicit truncation. Raw needs no LLM config,
+preflight or calls. `--analyze` uses the existing chat synthesis with the same
+numbers and a combined-material prompt; raw material is printed before analysis,
+so an analysis failure does not hide it. Legacy code-only query retains its
+LLM default, C# prompt and `--no-llm` mode.
+
+Missing, corrupt, locked, inaccessible, wrong-kind or embedding-incompatible
+indexes report independent errors while the other side continues. Empty results
+are reported separately from opening errors. A single configured embedding factory
+is shared; a common model-load failure can prevent both sides, with an explicit
+diagnostic. No second incompatible model is downloaded automatically. Exit codes:
+0 if material is available, 1 if none is available or analysis fails, 2 for invalid
+CLI/config. Actual indexing/search still runs embeddings (and may need model files
+or hardware); only the offline stub suite guarantees no model/network/GPU work.
+
+## Offline verification
+
+No additional dependencies are needed. Tests use temporary external corpora,
+deterministic counting embeddings and chat stubs, with network connections and
+real model factories forbidden:
+
+```powershell
+.venv/Scripts/python.exe -X utf8 -m unittest discover -s tests -v
+```
+
+They cover spans/fences, overlap/aliases/exclusions, no-op/changed/empty/deleted
+files, failure gates and old-version preservation, persist markers, index
+independence, legacy compatibility and docs-first auth retrieval/optional analysis.
+Stub results verify mechanics, not real semantic retrieval quality.
 
 ## Language support
 
