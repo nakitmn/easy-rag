@@ -64,10 +64,8 @@ def _build_parser(grammar_module: str) -> Parser:
 
 def _build_splitter(ext: str) -> CodeSplitter:
     cfg = SUPPORTED_LANGUAGES[ext]
-    # RAG_CHUNK_MAX_CHARS=400000 ≈ файл до 10 000 строк целиком: CodeSplitter
-    # не режет файл ≤ max_chars вовсе, поэтому не порождает сиротские чанки
-    # («{», «}» и т.п.). Риск: файл >~120K символов переполнит контекст
-    # enrichment-LLM — в проекте таких нет (максимум ~21K).
+    # Символьный бюджет AST-чанка задаётся только в .env. Промпты, metadata
+    # и контекстные заголовки добавляются отдельно и в этот бюджет не входят.
     return CodeSplitter(
         language=cfg["language"],
         max_chars=config.chunking().chunk_max_chars,

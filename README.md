@@ -2,7 +2,7 @@
 
 Local Python tool for semantic search over any C# codebase.
 Ask questions like "how does X work?" and get answers grounded in the actual code:
-retrieval over whole-file chunks enriched with LLM-generated summaries and keywords,
+retrieval over AST-based chunks enriched with LLM-generated summaries and keywords,
 followed by LLM synthesis of the answer.
 
 Standalone developer tooling, kept in its own repository — it indexes the target
@@ -14,7 +14,7 @@ project, never itself.
 SimpleDirectoryReader (.cs files)
         │
 IngestionPipeline
-  ├── CodeSplitter (tree-sitter)      AST chunking (whole-file chunks by default)
+  ├── CodeSplitter (tree-sitter)      AST chunking (8,000-character budget)
   ├── SummaryExtractor (LLM)          section_summary metadata
   ├── KeywordExtractor (LLM)          excerpt_keywords metadata
         │
@@ -106,11 +106,12 @@ Notes:
   use `{}` for a provider that does not support this option. Start with
   `RAG_NUM_WORKERS=1` to limit concurrent enrichment requests.
   Code chunks plus prompt and metadata must fit in the server context; the character
-  limit `RAG_CHUNK_MAX_CHARS` is not a token limit. The whole-file setting of 400,000
-  characters can exceed a 16K context on large generated or vendor files. Adjust
-  AST chunking or the corpus before expanding a small test to an entire project.
+  limit `RAG_CHUNK_MAX_CHARS` is not a token limit. The template uses 8,000 characters
+  per AST chunk, with prompt, metadata, and context headers added separately.
+  Files smaller than the budget generally remain whole; larger files are split along
+  AST boundaries. Token lengths still depend on the source text and model tokenizer.
   To regenerate enrichment after
-  changing the LLM or prompts, use a new `--index-dir` or deliberately rebuild with
+  changing the LLM, prompts, or AST chunk size, use a new `--index-dir` or deliberately rebuild with
   `--reset`: the current index profile does not track those changes.
 - For local Ollama enrichment, set its `/v1` base URL, model name and a nonempty
   placeholder key. Use provider-supported additional request arguments (for example,
