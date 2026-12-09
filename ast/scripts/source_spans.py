@@ -2,24 +2,40 @@
 from __future__ import annotations
 
 from llama_index.core.node_parser import CodeSplitter
+from llama_index.core.callbacks.schema import CBEventType, EventPayload
 from llama_index.core.schema import BaseNode, Document, MetadataMode
+from semantic_chunks import SourceScopes, source_scopes, structural_chunks
 
 
 class SourceSpanCodeSplitter(CodeSplitter):
-    """Keep upstream AST chunks and IDs, align stripped text in source order.
+    """Group contiguous code units and align stripped text in source order.
 
     NodeParser's generic postprocessing searches from the previous *start* + 1
     to support overlapping splitters. A small repeated AST chunk (e.g. ``}``)
     can consequently match inside the preceding chunk. CodeSplitter has no
     overlap: consume each chunk once, allowing only stripped whitespace gaps.
     All positions are Python character indices in the actual Document.text;
-    tree-sitter byte offsets are deliberately not used here.
+    tree-sitter byte offsets are deliberately not used for alignment here.
     """
+
+    @classmethod
+    def class_name(cls) -> str:
+        # Also invalidates serialized transformation/pipeline caches.
+        return "SourceSpanCodeSplitterStructuralV4"
+
+    def split_text(self, text: str) -> list[str]:
+        with self.callback_manager.event(
+            CBEventType.CHUNKING, payload={EventPayload.CHUNKS: [text]}
+        ) as event:
+            chunks = structural_chunks(self, text)
+            event.on_end(payload={EventPayload.CHUNKS: chunks})
+            return chunks
 
     def _postprocess_parsed_nodes(
         self, nodes: list[BaseNode], parent_doc_map: dict[str, Document]
     ) -> list[BaseNode]:
         positions: dict[str, int] = {}
+        contexts: dict[str, SourceScopes] = {}
         spans: list[tuple[int, int] | tuple[None, None]] = []
         for node in nodes:
             # Resolve before super() can reparent SOURCE to an ancestor.
@@ -44,6 +60,11 @@ class SourceSpanCodeSplitter(CodeSplitter):
                     f"after character {end}: chunk differs or source content was skipped"
                 )
             end = start + len(content)
+            if doc_id not in contexts:
+                contexts[doc_id] = source_scopes(self, parent.text)
+            context = contexts[doc_id].context(start, end)
+            if context:
+                node.metadata["code_context"] = context
             spans.append((start, end))
             positions[doc_id] = end
 

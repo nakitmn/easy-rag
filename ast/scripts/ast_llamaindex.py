@@ -25,6 +25,7 @@ from llama_index.core.schema import BaseNode
 
 import config
 from enrichment_prompts import CODE_KEYWORDS_PROMPT, CODE_SUMMARY_PROMPT
+from code_extractors import CodeKeywordExtractor, CodeSummaryExtractor
 from enrichment_lifecycle import EnrichmentSession, require_sync_enrichment_context
 from llm_provider import build_llm
 from source_spans import SourceSpanCodeSplitter
@@ -82,13 +83,13 @@ def _build_extractors(
     llm: LLM, num_workers: int, num_keywords: int
 ) -> Tuple[SummaryExtractor, KeywordExtractor]:
     return (
-        SummaryExtractor(
+        CodeSummaryExtractor(
             llm=llm,
             summaries=["self"],
             prompt_template=CODE_SUMMARY_PROMPT,
             num_workers=num_workers,
         ),
-        KeywordExtractor(
+        CodeKeywordExtractor(
             llm=llm,
             keywords=num_keywords,
             prompt_template=CODE_KEYWORDS_PROMPT,
@@ -116,7 +117,7 @@ def run(
     Метаданные каждого узла: ``file_path`` (от CodeSplitter), ``section_summary`` и
     ``excerpt_keywords`` (от extractors). Тексту узла добавляется контекстный
     заголовок (``// File: ... / Chunk i/n``) пост-факту — extractors работают с
-    чистым кодом, без заголовка.
+    исходным кодом и именами охватывающих AST-деклараций, без заголовка.
     """
     if enrich:
         require_sync_enrichment_context()

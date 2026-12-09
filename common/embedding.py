@@ -3,6 +3,10 @@ from typing import Optional
 from common import config
 
 
+class EmbeddingBudgetError(ValueError):
+    """Fatal preparation refusal: a complete embedding input would be truncated."""
+
+
 def _resolve_embed_device() -> str:
     device = config.embed().device
     if device != "auto":

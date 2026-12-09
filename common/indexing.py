@@ -15,6 +15,7 @@ from llama_index.core import StorageContext, VectorStoreIndex, load_index_from_s
 from llama_index.core.schema import Document, NodeRelationship
 
 from common.sources import identity, in_scope, scan_sources
+from common.embedding import EmbeddingBudgetError
 
 MANIFEST = "rag_sources.json"
 MARKER = ".rag-lock"
@@ -182,6 +183,10 @@ def update_index(*, kind: str, roots: list[Path], exclusions: list[str], index_d
                     record = {"canonical": key, "display": str(observation.path), "owners": owners,
                               "hash": content_hash, "node_ids": [n.node_id for n in nodes]}
                     prepared.append((doc, nodes, record))
+                except EmbeddingBudgetError:
+                    # A deterministic model-budget failure cannot improve by
+                    # continuing the corpus. No prepared document is replaced.
+                    raise
                 except Exception as exc:
                     for sid in observation.owners:
                         scan.sources[sid]["complete"] = False

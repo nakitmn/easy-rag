@@ -365,6 +365,58 @@ metadata, instructions and special tokens. See [the source, coverage, budget and
 migration contracts](docs/splitting.md). Complex nesting/extensions are unsupported
 and URLs are never fetched.
 
+C# splitting uses policy `csharp-structural-v4`. It prefers shallow AST declaration
+and statement boundaries. Container headers, using directives and opening/closing
+braces stay with adjacent substantive code in source order. Large classes split
+between members; overlong members descend to statements and initializer/collection
+elements, and overlong lexical tokens/signatures use character cuts. Modifier,
+type, variable-name, `new[]` and quote prefixes are not split points. The first
+statement/accessor stays with its signature, and closing delimiters stay with the
+unit they close. A continued member finishes before the next member. Small types
+remain whole when they and their required outer prefix fit the budget.
+
+Continuations carry verified enclosing identities in the string `code_context`:
+namespace/type, method/constructor/destructor, field/event variable, property,
+indexer, operator symbol/conversion target, accessor, delegate/enum member and local
+function. Context scopes must contain all real code tokens in the fragment;
+leading comments/foreign close delimiters cannot assign an unrelated owner.
+Identity names are assembled from AST tokens without comment trivia; checked
+operators, conversion target types and qualified interfaces retain their names.
+Continued nested members keep their enclosing lexical closing tail with code,
+including accessors in properties/indexers before another member.
+Identities come from the AST/source, supply no behavior, and never repeat bodies
+or parameter lists. As with method names, overloads share their member-family name.
+These fragments need not be independently compilable. A literal consisting only
+of punctuation is still source data; its continuation is identified by its member
+context, not discarded by a blanket punctuation filter.
+
+Each raw C# chunk is one contiguous slice of the actual `SimpleDirectoryReader`
+Document text, with only `str.strip()` at chunk edges. Internal whitespace, CRLF,
+BOM and Unicode are not normalized by the splitter. Whitespace-only gaps are
+allowed; every nonwhitespace source character appears exactly once, in order.
+Spans are half-open Python character offsets before context headers are added.
+There is no source-file size cap. If a structural prefix/suffix itself cannot fit
+beside any substantive code within the configured chunk budget, preparation fails
+explicitly instead of persisting an orphan. Files containing only comments or
+directives are intrinsically service units and are preserved.
+
+The production C# budget remains `RAG_CHUNK_MAX_CHARS` on raw source text.
+Metadata, headers and extractor prompts are outside this budget; it is not a
+proof of the complete model token envelope. No model/tokenizer limit was raised.
+Explicit `CodeSplitter` token mode also measures each emitted range, but the
+factory remains in character mode. Arbitrarily long tokens/signatures may require
+cuts inside a token and depend on `code_context` to identify their owner.
+
+The C# sources manifest now fingerprints the structural policy and character
+budget; old `csharp-v1`, `csharp-structural-v2` and `csharp-structural-v3` manifests are refused before
+unchanged-file skipping.
+Legacy C# writers also require the policy/budget in `rag_meta.json`, saved with
+each checkpoint; old or unknown policies require a new directory. Existing stores
+remain readable. Document/source identities and node-ID formulas are unchanged:
+node ordinals can denote different source ranges after rechunking, so rebuild
+into a separate directory and never combine old/new node sets. The splitter's
+serialized class name also invalidates old transformation caches.
+
 Changing the configured embedding model/max_length, identity/splitter version,
 docs budget or C# sources mode/chunk budget requires a new index directory.
 Sources/exclusions may change without that refusal, subject to conservative
@@ -420,3 +472,19 @@ Stub results verify mechanics, not real semantic retrieval quality.
 C# (`.cs`) only at the moment. The `SUPPORTED_LANGUAGES` registry in `ast_llamaindex.py`
 is designed for extension: install a tree-sitter grammar package (e.g. `tree-sitter-kotlin`)
 and add a single registry entry.
+
+Offline code regressions run with `python -m unittest discover -s tests -v`.
+The enrichment tests check source projection and response plumbing, not model
+quality. Budget/store tests use a deterministic tokenizer and synthetic models;
+they do not claim real BGE token counts. Set `RAG_TEST_TOKENIZER_JSON` to an
+existing BGE tokenizer.json (or use an existing local llama-index cache) for the
+optional real tokenizer/SDK boundary cases. Missing cache is reported as skipped;
+tests never download tokenizers or model weights. All stores are temporary.
+
+Code inputs are validated with the attached HF tokenizer on the complete embedding
+payload, including headers, metadata, model text prompt and special tokens: once
+before enrichment for known input and again after responses before embedding.
+Preparation is private; only successful documents replace stored documents.
+Legacy checkpoints record both the structural policy/budget and embedding payload
+policy/model/max_length. Sources signatures carry the same policies. Old or
+unknown policies cannot become fresh through unchanged-file skipping.

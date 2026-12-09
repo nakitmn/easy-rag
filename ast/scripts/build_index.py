@@ -4,7 +4,7 @@
 редактируется). Enrichment — LLM домена ``enrichment`` (конфиг в корневом
 ``.env``, см. ``config.py``), эмбеддинг — локальная модель (``RAG_EMBED_*``).
 
-Инкрементальность: docstore-дедуп llama-index по стабильным id документов
+Инкрементальность: docstore hashes по стабильным id документов
 (sha256 от repo-relative пути) — неизменённые файлы пропускаются до сплиттера
 (0 LLM-вызовов, 0 эмбеддингов). Маркер ``rag_profile`` в metadata входит в
 hash документа: смена режима (enrich↔plain) или embedding-модели переиндексирует
@@ -19,8 +19,9 @@ docstore.json, index_store.json, default__vector_store.json (+ стабы) и
 — ошибка без ``--switch-root``; смена профиля (enrich↔plain
 или embedding-модель) — предупреждение с подсказкой ``--reset``.
 
-Дефолт docstore_strategy=UPSERTS: повторные прогоны только обновляют, ничего
-не удаляют (частичный прогон по подпапке безопасен). ``--prune`` удаляет
+Подготовка выполняется без persistent docstore/vector_store; старый документ
+заменяется лишь после token preflight, enrichment и embedding. Повторные прогоны
+только обновляют, ничего не удаляют (частичный прогон по подпапке безопасен). ``--prune`` удаляет
 документы, отсутствующие в текущем прогоне, — вручную (``delete_ref_doc`` +
 ``vector_store.delete``): встроенный UPSERTS_AND_DELETE в 0.14.x несовместим с
 чанками в docstore — сносит их как «пропавшие документы», потому что
@@ -54,7 +55,8 @@ from llama_index.core import (
     VectorStoreIndex,
     load_index_from_storage,
 )
-from llama_index.core.ingestion import DocstoreStrategy, IngestionPipeline
+from llama_index.core.ingestion import IngestionPipeline
+from llama_index.core.extractors.interface import DEFAULT_NODE_TEXT_TEMPLATE
 from llama_index.core.schema import BaseNode, Document, TransformComponent
 
 import config
@@ -70,6 +72,9 @@ from ast_llamaindex import (
 )
 from llm_provider import LLMConfigError, build_enrichment_llm
 from enrichment_lifecycle import EnrichmentSession, require_sync_enrichment_context
+from semantic_chunks import CHUNK_POLICY
+from embedding_budget import EMBEDDING_PAYLOAD_POLICY, validate_embedding_payload
+from common.embedding import EmbeddingBudgetError
 
 # Metadata-ключи, НЕ попадающие в текст эмбеддинга и LLM-контекста. Всё
 # остальное (file_path, section_summary, excerpt_keywords) — попадает.
@@ -97,6 +102,14 @@ def _read_meta(index_dir: Path) -> Optional[dict]:
         return json.load(f)
 
 
+def _chunk_policy() -> dict:
+    return {"splitter": CHUNK_POLICY, "max_chars": config.chunking().chunk_max_chars}
+
+
+def _embedding_payload_policy() -> dict:
+    return {"policy": EMBEDDING_PAYLOAD_POLICY, "embedding": embedding_signature()}
+
+
 def _write_meta(index_dir: Path, corpus_root: Path, profile: str) -> None:
     try:
         # Относительный от каталога индекса корень делает rag_meta.json
@@ -112,6 +125,8 @@ def _write_meta(index_dir: Path, corpus_root: Path, profile: str) -> None:
         "schema_version": 2,
         "corpus_root": saved_root,
         "profile": profile,
+        "chunk_policy": _chunk_policy(),
+        "embedding_payload_policy": _embedding_payload_policy(),
     }
     index_dir.mkdir(parents=True, exist_ok=True)
     with (index_dir / "rag_meta.json").open("w", encoding="utf-8") as f:
@@ -203,6 +218,42 @@ class HeaderMetadataTransform(TransformComponent):
         return nodes
 
 
+def _prepare_code_nodes(documents, splitter, extractors, embed_model, session):
+    """Private staging: check known input before LLM, final input before embedding.
+
+    Neither pipeline has a persistent docstore/vector_store. Budget checks live
+    outside the transformation cache and always run, including cached responses.
+    """
+    nodes = list(splitter(documents))
+    projected = [node.model_copy(deep=True) for node in nodes]
+    if extractors:
+        for node in projected:
+            node.text_template = DEFAULT_NODE_TEXT_TEMPLATE
+    HeaderMetadataTransform()(projected)
+    validate_embedding_payload(projected, embed_model, phase="before-enrichment")
+
+    pipeline = IngestionPipeline(transformations=[*extractors, HeaderMetadataTransform()])
+    nodes = list(session.run(pipeline, nodes=nodes) if extractors else pipeline.run(nodes=nodes))
+    validate_embedding_payload(nodes, embed_model, phase="before-embedding")
+    embedding = IngestionPipeline(transformations=[embed_model])
+    return list(session.run(embedding, nodes=nodes) if extractors else embedding.run(nodes=nodes))
+
+
+def _replace_legacy_documents(index, sc, documents, nodes):
+    """Replace only after the entire private preparation succeeded."""
+    grouped = {doc.id_: [] for doc in documents}
+    for node in nodes:
+        if node.ref_doc_id not in grouped:
+            raise ValueError(f"Prepared code node has unknown source: {node.node_id}")
+        grouped[node.ref_doc_id].append(node)
+    for doc in documents:
+        delete_document(index, doc.id_)
+        if grouped[doc.id_]:
+            index.insert_nodes(grouped[doc.id_])
+        sc.docstore.add_documents([doc], allow_update=True)
+        sc.docstore.set_document_hash(doc.id_, doc.hash)
+
+
 # --- Storage -------------------------------------------------------------------
 
 def _load_or_create_index(
@@ -268,6 +319,9 @@ def build_index(
             not (persist_dir / "index_store.json").is_file()):
         raise ValueError("Unknown/incomplete legacy storage; use a new directory")
     meta = _read_meta(persist_dir)
+    if (not reset and (persist_dir / "index_store.json").exists() and
+            (not meta or meta.get("embedding_payload_policy") != _embedding_payload_policy())):
+        raise ValueError("Code embedding payload policy changed or is unknown; use a new index directory")
     if reset and persist_dir.exists():
         shutil.rmtree(persist_dir)
     persist_dir.mkdir(parents=True, exist_ok=True)
@@ -297,6 +351,10 @@ def build_index(
                 "Неизменённые файлы не будут пересчитаны — для полной "
                 "пересборки запусти с --reset. Прогон продолжается."
             )
+
+    if (not reset and (persist_dir / "index_store.json").exists() and
+            (not meta or meta.get("chunk_policy") != _chunk_policy())):
+        raise ValueError("C# chunk policy changed or is unknown; rebuild in a new index directory")
 
     t0 = time.perf_counter()
     print(
@@ -343,7 +401,6 @@ def build_index(
         d.id_: sc.docstore.get_document_hash(d.id_) for d in documents
     }
 
-    header_transform = HeaderMetadataTransform()
     splitters = {ext: _build_splitter(ext) for ext in SUPPORTED_LANGUAGES}
     # Resolve enrichment only after dedup: no-op updates need no LLM or loop.
     needs_enrichment = enrich and any(d.hash != hashes_before[d.id_] for d in documents)
@@ -363,11 +420,6 @@ def build_index(
     with EnrichmentSession() as session:
         session.set_llm(llm)
 
-        def run_pipeline(pipeline, documents):
-            if needs_enrichment:
-                return session.run(pipeline, documents=documents)
-            return pipeline.run(documents=documents)
-
         for ext, splitter in splitters.items():
             docs = [
                 d
@@ -382,26 +434,29 @@ def build_index(
                 f"🔧 [{ext}] {mode}: {len(docs)} файлов, "
                 f"{n_batches} батчей по ≤{batch_size}..."
             )
-            pipeline = IngestionPipeline(
-                transformations=[splitter, *extractors, header_transform, embed_model],
-                vector_store=sc.vector_store,
-                docstore=sc.docstore,
-                docstore_strategy=DocstoreStrategy.UPSERTS,
-            )
             for bi in range(n_batches):
                 batch = docs[bi * batch_size : (bi + 1) * batch_size]
+                changed = [d for d in batch if d.hash != hashes_before[d.id_]]
+                ready: List[Document] = []
                 nodes: List[BaseNode] = []
                 try:
-                    nodes = list(run_pipeline(pipeline, batch))
+                    if changed:
+                        nodes = _prepare_code_nodes(changed, splitter, extractors, embed_model, session)
+                        ready = changed
                     consecutive_failures = 0
+                except EmbeddingBudgetError:
+                    raise
                 except Exception:
                     # Битый файл или сбой эндпоинта не должен валить батч:
                     # изолируем per-file (неизменённые доки дедуп пропустит
                     # бесплатно, без LLM).
-                    for d in batch:
+                    for d in changed:
                         try:
-                            nodes.extend(run_pipeline(pipeline, [d]))
+                            nodes.extend(_prepare_code_nodes([d], splitter, extractors, embed_model, session))
+                            ready.append(d)
                             consecutive_failures = 0
+                        except EmbeddingBudgetError:
+                            raise
                         except Exception as e:
                             consecutive_failures += 1
                             failed[d.id_] = (
@@ -424,23 +479,18 @@ def build_index(
                                     f"{_MAX_CONSECUTIVE_FILE_FAILURES} файлов "
                                     "подряд не проиндексированы"
                                 ) from e
+                _replace_legacy_documents(index, sc, ready, nodes)
                 all_nodes.extend(nodes)
-                # Изменившийся-и-упавший док теряет hash-запись in-memory ещё в
-                # _handle_upserts — исключаем failed, иначе посчитается processed.
+                # Only successfully prepared documents have been replaced.
                 batch_changed = [
                     d
                     for d in batch
                     if d.id_ not in failed
                     and sc.docstore.get_document_hash(d.id_) != hashes_before[d.id_]
                 ]
-                # Пайплайн кладёт в docstore только исходные документы (чанки —
-                # лишь в vector store). insert_nodes: чанки → docstore (тексты для
-                # ретривера) + регистрация index_struct; идемпотентно, эмбеддинги
-                # уже на узлах.
-                if nodes:
-                    index.insert_nodes(nodes)
                 if nodes or batch_changed:
                     sc.persist(persist_dir=str(persist_dir))
+                    _write_meta(persist_dir, Path(code_path).resolve(), profile)
                 failed_here = sum(1 for d in batch if d.id_ in failed)
                 print(
                     f"   📦 [{ext}] батч {bi + 1}/{n_batches}: "
@@ -510,14 +560,14 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
         require_sync_enrichment_context()
     cc = config.chunking()
     model = embed_model if embed_model is not None else build_embed_model()
-    transformations = None
+    components = None
     setup_error = None
 
     def prepare(doc, embed):
-        nonlocal transformations, setup_error
+        nonlocal components, setup_error
         if setup_error is not None:
             raise RuntimeError(f"C# sources setup failed earlier in this update: {setup_error}") from setup_error
-        if transformations is None:
+        if components is None:
             try:
                 llm = None
                 if enrich:
@@ -525,14 +575,13 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
                     session.set_llm(llm)
                     _ensure_enrichment_llm_alive(llm)
                 extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords) if enrich else ()
-                transformations = [_build_splitter(".cs"), *extractors, HeaderMetadataTransform(), embed]
+                components = (_build_splitter(".cs"), extractors)
             except Exception as exc:
                 # This setup is shared by all files, not a per-document retry.
                 setup_error = exc
                 raise
-        pipeline = IngestionPipeline(transformations=transformations)
-        return (session.run(pipeline, documents=[doc]) if enrich
-                else pipeline.run(documents=[doc]))
+        splitter, extractors = components
+        return _prepare_code_nodes([doc], splitter, extractors, embed, session)
 
     def read_document(path):
         return SimpleDirectoryReader(input_files=[str(path)], errors="strict",
@@ -541,7 +590,8 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
     with EnrichmentSession() as session:
         return update_index(
             kind="code", roots=sources, exclusions=exclusions, index_dir=index_dir,
-            signature={"identity": 1, "splitter": "csharp-v1", "max_chars": cc.chunk_max_chars,
+            signature={"identity": 1, "splitter": CHUNK_POLICY, "max_chars": cc.chunk_max_chars,
+                       "embedding_payload_policy": EMBEDDING_PAYLOAD_POLICY,
                        "enrich": enrich, "embedding": embedding_signature()},
             embed_model=model, prepare=prepare, read_document=read_document,
             batch_size=cc.batch_size if batch_size is None else batch_size,
