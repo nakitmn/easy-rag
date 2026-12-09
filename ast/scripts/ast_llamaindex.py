@@ -27,6 +27,7 @@ import config
 from enrichment_prompts import CODE_KEYWORDS_PROMPT, CODE_SUMMARY_PROMPT
 from enrichment_lifecycle import EnrichmentSession, require_sync_enrichment_context
 from llm_provider import build_llm
+from source_spans import SourceSpanCodeSplitter
 
 from tree_sitter import Language, Parser
 
@@ -67,7 +68,7 @@ def _build_splitter(ext: str) -> CodeSplitter:
     cfg = SUPPORTED_LANGUAGES[ext]
     # Символьный бюджет AST-чанка задаётся только в .env. Промпты, metadata
     # и контекстные заголовки добавляются отдельно и в этот бюджет не входят.
-    return CodeSplitter(
+    return SourceSpanCodeSplitter(
         language=cfg["language"],
         max_chars=config.chunking().chunk_max_chars,
         parser=_build_parser(cfg["grammar"]),
