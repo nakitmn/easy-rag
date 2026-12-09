@@ -11,6 +11,9 @@ torch==2.14.1
 tree-sitter==0.26.0
 tree-sitter-c-sharp==0.23.5
 python-dotenv==1.2.2
+PyYAML==6.0.3
+# Offline Markdown audit reads the actual tokenizer JSON without model weights.
+tokenizers==0.23.3
 
 # Будущие языки — раскомментировать при добавлении в SUPPORTED_LANGUAGES:
 # tree-sitter-kotlin

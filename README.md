@@ -349,16 +349,21 @@ before querying their indexes. Updates return 0 when complete, 1 for incomplete/
 failed work; invalid configuration/CLI is an error. Never treat a partial update as
 a successful cleanup.
 
-Markdown splitting preserves the preamble, ATX H1–H6 and simple Setext heading
-paths, section/part ordinals, file path/name and line/character spans in normalized
-UTF-8 text (BOM removed, CRLF normalized). Headings inside backtick/tilde fences
-are not sections. Short fences stay whole; long blocks split by lines, excessively
-long lines by characters, retaining all source text with repeated fence/info and
-heading context. EOF fences receive a synthetic close. Source overlap is zero;
-synthetic context/wrappers are identified separately by metadata. The character
-budget excludes that added context and does not guarantee an embedding token limit.
-This is not a full CommonMark parser; complex nesting/extensions are unsupported,
-links/tables stay as text, and URLs are never fetched.
+Markdown splitting preserves ATX H1–H6 and simple Setext heading paths, body
+section/part ordinals and exact line/character spans in normalized UTF-8 source
+(BOM removed, CRLF/CR normalized by the reader). Valid opening YAML frontmatter
+stays in the archived Document and is omitted from retrieval; YAML-only documents
+have zero retrieval nodes. Short tables/fences stay whole; long pipe tables repeat
+their column schema, overlong rows carry explicit fragment context, and long/EOF
+fences receive synthetic wrappers. Raw body source overlap is zero. Table/fence
+wrappers count toward the character budget; File/Section context remains separate.
+Empty parent headings travel with their first child's content, while real short
+answers and leaf headings are retained. Table blanks and fence delimiters stay
+with body content instead of producing empty standalone vectors.
+The actual HF tokenizer validates full embedding inputs before embedding, including
+metadata, instructions and special tokens. See [the source, coverage, budget and
+migration contracts](docs/splitting.md). Complex nesting/extensions are unsupported
+and URLs are never fetched.
 
 Changing the configured embedding model/max_length, identity/splitter version,
 docs budget or C# sources mode/chunk budget requires a new index directory.
