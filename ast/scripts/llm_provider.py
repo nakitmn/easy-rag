@@ -79,6 +79,10 @@ def build_llm(
         **(cfg.additional_kwargs or {}),
         **(kwargs.pop("additional_kwargs", None) or {}),
     }
+    if resolved_domain == "enrichment":
+        # Client request timeout (sync/async SDK), not a model request-body field.
+        # Preserve an explicit timeout override supplied by the caller.
+        kwargs.setdefault("timeout", cfg.request_timeout_s)
 
     return OpenAILike(
         model=model or cfg.model,

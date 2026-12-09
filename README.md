@@ -110,6 +110,18 @@ for the full list of variables and their meaning.
 
 Notes:
 
+- `RAG_ENRICHMENT_REQUEST_TIMEOUT=120.0` sets the client timeout in seconds for
+  actual enrichment LLM requests in both sync and async HTTP SDK clients.
+  It must be a positive finite number; missing, blank or invalid values raise
+  `ConfigError` only when enrichment settings are used. Add this required line
+  to an existing `.env` manually; 120 seconds is the template's initial value,
+  with no fallback in code. Query, docs builds, raw search and C# `--no-enrich`
+  do not require it. An explicit factory `timeout=` overrides this value after
+  config validation. This is separate from `RAG_ENRICHMENT_PREFLIGHT_TIMEOUT`
+  (10 seconds in the template), which limits the preflight `GET /models`.
+  Increasing the request timeout allows the client to wait longer; it does not
+  speed up the backend or guarantee a successful response. Query timeouts and
+  existing retries are unchanged.
 - `RAG_ENRICHMENT_ADDITIONAL_KWARGS` is a required JSON object of extra OpenAI
   request arguments. The template sets
   `{"extra_body":{"thinking":{"type":"disabled"}}}` for GLM-4.5-Flash;

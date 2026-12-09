@@ -62,6 +62,7 @@ class LLMConfig:
     context_window: int
     preflight_timeout_s: Optional[float] = None  # только enrichment-домен
     additional_kwargs: Optional[dict] = None  # только enrichment-домен
+    request_timeout_s: Optional[float] = None  # только enrichment-домен
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,7 @@ def _float(
         value >= minimum if allow_equal else value > minimum
     )
     if not ok:
-        problems.append(f"{name}: {raw!r} — ожидается число {op} {minimum}")
+        problems.append(f"{name}: {raw!r} — ожидается конечное число {op} {minimum}")
         return None
     return value
 
@@ -194,6 +195,9 @@ def enrichment_llm() -> LLMConfig:
             "RAG_ENRICHMENT_PREFLIGHT_TIMEOUT", problems, 0.0, allow_equal=False
         ),
         additional_kwargs=_json_object("RAG_ENRICHMENT_ADDITIONAL_KWARGS", problems),
+        request_timeout_s=_float(
+            "RAG_ENRICHMENT_REQUEST_TIMEOUT", problems, 0.0, allow_equal=False
+        ),
     )
     if problems:
         _raise("LLM «enrichment»", problems)
