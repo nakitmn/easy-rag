@@ -132,6 +132,11 @@ Notes:
   per AST chunk, with prompt, metadata, and context headers added separately.
   Files smaller than the budget generally remain whole; larger files are split along
   AST boundaries. Token lengths still depend on the source text and model tokenizer.
+  C# `start_char_idx`/`end_char_idx` are ordered, non-overlapping Python character
+  offsets into the loaded `Document.text`. They cover the stripped source chunk,
+  excluding later `// File` / `// Chunk Part` headers. Repeated fragments are
+  matched after the previous chunk's end; an unalignable chunk raises an error.
+  This source-position correction does not update existing persisted indexes.
   To regenerate enrichment after
   changing the LLM, prompts, or AST chunk size, use a new `--index-dir` or deliberately rebuild with
   `--reset`: the current index profile does not track those changes.
