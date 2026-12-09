@@ -69,6 +69,7 @@ from ast_llamaindex import (
     _inject_context_headers,
 )
 from llm_provider import LLMConfigError, build_enrichment_llm
+from enrichment_lifecycle import EnrichmentSession, require_sync_enrichment_context
 
 # Metadata-ключи, НЕ попадающие в текст эмбеддинга и LLM-контекста. Всё
 # остальное (file_path, section_summary, excerpt_keywords) — попадает.
@@ -249,6 +250,8 @@ def build_index(
     Возвращает статистику: files_loaded/processed/skipped/failed,
     chunks_indexed, docstore_docs, vectors, тайминги.
     """
+    if enrich:
+        require_sync_enrichment_context()
     ec = config.embed()
     if max_files is None:
         max_files = config.chunking().max_files
@@ -303,10 +306,6 @@ def build_index(
     embed_model = build_embed_model()
     Settings.embed_model = embed_model  # для insert_nodes и ретривера
 
-    llm = None
-    if enrich:
-        llm = build_enrichment_llm()
-        _ensure_enrichment_llm_alive(llm)
     t_setup = time.perf_counter() - t0
 
     sc = (
@@ -346,7 +345,12 @@ def build_index(
 
     header_transform = HeaderMetadataTransform()
     splitters = {ext: _build_splitter(ext) for ext in SUPPORTED_LANGUAGES}
-    if enrich:
+    # Resolve enrichment only after dedup: no-op updates need no LLM or loop.
+    needs_enrichment = enrich and any(d.hash != hashes_before[d.id_] for d in documents)
+    llm = None
+    if needs_enrichment:
+        llm = build_enrichment_llm()
+        _ensure_enrichment_llm_alive(llm)
         cc = config.chunking()
         extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords)
     else:
@@ -356,87 +360,95 @@ def build_index(
     consecutive_failures = 0
     all_nodes: List[BaseNode] = []
     t_run = time.perf_counter()
-    for ext, splitter in splitters.items():
-        docs = [
-            d
-            for d in documents
-            if Path(d.metadata.get("file_path", "")).suffix.lower() == ext
-        ]
-        if not docs:
-            continue
-        n_batches = (len(docs) + batch_size - 1) // batch_size
-        mode = "AST + enrichment + embedding" if enrich else "AST + embedding"
-        print(
-            f"🔧 [{ext}] {mode}: {len(docs)} файлов, "
-            f"{n_batches} батчей по ≤{batch_size}..."
-        )
-        pipeline = IngestionPipeline(
-            transformations=[splitter, *extractors, header_transform, embed_model],
-            vector_store=sc.vector_store,
-            docstore=sc.docstore,
-            docstore_strategy=DocstoreStrategy.UPSERTS,
-        )
-        for bi in range(n_batches):
-            batch = docs[bi * batch_size : (bi + 1) * batch_size]
-            nodes: List[BaseNode] = []
-            try:
-                nodes = list(pipeline.run(documents=batch))
-                consecutive_failures = 0
-            except Exception:
-                # Битый файл или сбой эндпоинта не должен валить батч:
-                # изолируем per-file (неизменённые доки дедуп пропустит
-                # бесплатно, без LLM).
-                for d in batch:
-                    try:
-                        nodes.extend(pipeline.run(documents=[d]))
-                        consecutive_failures = 0
-                    except Exception as e:
-                        consecutive_failures += 1
-                        failed[d.id_] = (
-                            d.metadata.get("file_path", d.id_),
-                            str(e),
-                        )
-                        print(
-                            f"   ⚠️  Файл не проиндексирован: "
-                            f"{failed[d.id_][0]} ({str(e)[:160]})"
-                        )
-                        if consecutive_failures >= _MAX_CONSECUTIVE_FILE_FAILURES:
-                            print(
-                                f"\n❌ {_MAX_CONSECUTIVE_FILE_FAILURES} файлов "
-                                "подряд не проиндексированы — эндпоинт "
-                                "недоступен или файлы битые. Останавливаю "
-                                f"прогон; прогресс персистнут ({persist_dir}). "
-                                "Перезапусти позже — продолжит с места остановки."
-                            )
-                            raise RuntimeError(
-                                f"{_MAX_CONSECUTIVE_FILE_FAILURES} файлов "
-                                "подряд не проиндексированы"
-                            ) from e
-            all_nodes.extend(nodes)
-            # Изменившийся-и-упавший док теряет hash-запись in-memory ещё в
-            # _handle_upserts — исключаем failed, иначе посчитается processed.
-            batch_changed = [
+    with EnrichmentSession() as session:
+        session.set_llm(llm)
+
+        def run_pipeline(pipeline, documents):
+            if needs_enrichment:
+                return session.run(pipeline, documents=documents)
+            return pipeline.run(documents=documents)
+
+        for ext, splitter in splitters.items():
+            docs = [
                 d
-                for d in batch
-                if d.id_ not in failed
-                and sc.docstore.get_document_hash(d.id_) != hashes_before[d.id_]
+                for d in documents
+                if Path(d.metadata.get("file_path", "")).suffix.lower() == ext
             ]
-            # Пайплайн кладёт в docstore только исходные документы (чанки —
-            # лишь в vector store). insert_nodes: чанки → docstore (тексты для
-            # ретривера) + регистрация index_struct; идемпотентно, эмбеддинги
-            # уже на узлах.
-            if nodes:
-                index.insert_nodes(nodes)
-            if nodes or batch_changed:
-                sc.persist(persist_dir=str(persist_dir))
-            failed_here = sum(1 for d in batch if d.id_ in failed)
+            if not docs:
+                continue
+            n_batches = (len(docs) + batch_size - 1) // batch_size
+            mode = "AST + enrichment + embedding" if enrich else "AST + embedding"
             print(
-                f"   📦 [{ext}] батч {bi + 1}/{n_batches}: "
-                f"обработано {len(batch_changed)}, "
-                f"пропущено {len(batch) - len(batch_changed) - failed_here}, "
-                f"не удалось {failed_here} "
-                f"({time.perf_counter() - t_run:.0f} с)"
+                f"🔧 [{ext}] {mode}: {len(docs)} файлов, "
+                f"{n_batches} батчей по ≤{batch_size}..."
             )
+            pipeline = IngestionPipeline(
+                transformations=[splitter, *extractors, header_transform, embed_model],
+                vector_store=sc.vector_store,
+                docstore=sc.docstore,
+                docstore_strategy=DocstoreStrategy.UPSERTS,
+            )
+            for bi in range(n_batches):
+                batch = docs[bi * batch_size : (bi + 1) * batch_size]
+                nodes: List[BaseNode] = []
+                try:
+                    nodes = list(run_pipeline(pipeline, batch))
+                    consecutive_failures = 0
+                except Exception:
+                    # Битый файл или сбой эндпоинта не должен валить батч:
+                    # изолируем per-file (неизменённые доки дедуп пропустит
+                    # бесплатно, без LLM).
+                    for d in batch:
+                        try:
+                            nodes.extend(run_pipeline(pipeline, [d]))
+                            consecutive_failures = 0
+                        except Exception as e:
+                            consecutive_failures += 1
+                            failed[d.id_] = (
+                                d.metadata.get("file_path", d.id_),
+                                str(e),
+                            )
+                            print(
+                                f"   ⚠️  Файл не проиндексирован: "
+                                f"{failed[d.id_][0]} ({str(e)[:160]})"
+                            )
+                            if consecutive_failures >= _MAX_CONSECUTIVE_FILE_FAILURES:
+                                print(
+                                    f"\n❌ {_MAX_CONSECUTIVE_FILE_FAILURES} файлов "
+                                    "подряд не проиндексированы — эндпоинт "
+                                    "недоступен или файлы битые. Останавливаю "
+                                    f"прогон; прогресс персистнут ({persist_dir}). "
+                                    "Перезапусти позже — продолжит с места остановки."
+                                )
+                                raise RuntimeError(
+                                    f"{_MAX_CONSECUTIVE_FILE_FAILURES} файлов "
+                                    "подряд не проиндексированы"
+                                ) from e
+                all_nodes.extend(nodes)
+                # Изменившийся-и-упавший док теряет hash-запись in-memory ещё в
+                # _handle_upserts — исключаем failed, иначе посчитается processed.
+                batch_changed = [
+                    d
+                    for d in batch
+                    if d.id_ not in failed
+                    and sc.docstore.get_document_hash(d.id_) != hashes_before[d.id_]
+                ]
+                # Пайплайн кладёт в docstore только исходные документы (чанки —
+                # лишь в vector store). insert_nodes: чанки → docstore (тексты для
+                # ретривера) + регистрация index_struct; идемпотентно, эмбеддинги
+                # уже на узлах.
+                if nodes:
+                    index.insert_nodes(nodes)
+                if nodes or batch_changed:
+                    sc.persist(persist_dir=str(persist_dir))
+                failed_here = sum(1 for d in batch if d.id_ in failed)
+                print(
+                    f"   📦 [{ext}] батч {bi + 1}/{n_batches}: "
+                    f"обработано {len(batch_changed)}, "
+                    f"пропущено {len(batch) - len(batch_changed) - failed_here}, "
+                    f"не удалось {failed_here} "
+                    f"({time.perf_counter() - t_run:.0f} с)"
+                )
     t_pipeline = time.perf_counter() - t_run
 
     # Финальный безусловный персист: флашит --prune-удаления и удаления
@@ -494,6 +506,8 @@ def build_index(
 
 def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
                         max_files=None, batch_size=None, embed_model=None):
+    if enrich:
+        require_sync_enrichment_context()
     cc = config.chunking()
     model = embed_model if embed_model is not None else build_embed_model()
     transformations = None
@@ -508,6 +522,7 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
                 llm = None
                 if enrich:
                     llm = build_enrichment_llm()
+                    session.set_llm(llm)
                     _ensure_enrichment_llm_alive(llm)
                 extractors = _build_extractors(llm, cc.num_workers, cc.num_keywords) if enrich else ()
                 transformations = [_build_splitter(".cs"), *extractors, HeaderMetadataTransform(), embed]
@@ -515,20 +530,23 @@ def build_sources_index(sources, index_dir, *, exclusions, enrich=True,
                 # This setup is shared by all files, not a per-document retry.
                 setup_error = exc
                 raise
-        return IngestionPipeline(transformations=transformations).run(documents=[doc])
+        pipeline = IngestionPipeline(transformations=transformations)
+        return (session.run(pipeline, documents=[doc]) if enrich
+                else pipeline.run(documents=[doc]))
 
     def read_document(path):
         return SimpleDirectoryReader(input_files=[str(path)], errors="strict",
                                      raise_on_error=True).load_data()[0]
 
-    return update_index(
-        kind="code", roots=sources, exclusions=exclusions, index_dir=index_dir,
-        signature={"identity": 1, "splitter": "csharp-v1", "max_chars": cc.chunk_max_chars,
-                   "enrich": enrich, "embedding": embedding_signature()},
-        embed_model=model, prepare=prepare, read_document=read_document,
-        batch_size=cc.batch_size if batch_size is None else batch_size,
-        max_files=cc.max_files if max_files is None else max_files,
-    )
+    with EnrichmentSession() as session:
+        return update_index(
+            kind="code", roots=sources, exclusions=exclusions, index_dir=index_dir,
+            signature={"identity": 1, "splitter": "csharp-v1", "max_chars": cc.chunk_max_chars,
+                       "enrich": enrich, "embedding": embedding_signature()},
+            embed_model=model, prepare=prepare, read_document=read_document,
+            batch_size=cc.batch_size if batch_size is None else batch_size,
+            max_files=cc.max_files if max_files is None else max_files,
+        )
 
 
 if __name__ == "__main__":

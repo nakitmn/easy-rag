@@ -1,7 +1,7 @@
 """AST-чанкинг кода + LLM-enrichment (summary, keywords) одним IngestionPipeline.
 
 CodeSplitter нарезает исходники по AST; SummaryExtractor и KeywordExtractor
-обогащают каждый чанк через GLM прямо во время ``pipeline.run()`` — без отдельного
+обогащают каждый чанк через GLM прямо во время ``pipeline.arun()`` — без отдельного
 ручного шага суммаризации. Конкурентность встроена в extractors (``num_workers``).
 
 Поддерживаемые языки задаются реестром ``SUPPORTED_LANGUAGES``. Сейчас — только
@@ -25,6 +25,7 @@ from llama_index.core.schema import BaseNode
 
 import config
 from enrichment_prompts import CODE_KEYWORDS_PROMPT, CODE_SUMMARY_PROMPT
+from enrichment_lifecycle import EnrichmentSession, require_sync_enrichment_context
 from llm_provider import build_llm
 
 from tree_sitter import Language, Parser
@@ -107,7 +108,7 @@ def run(
 
     ``max_files`` = None → значение из конфига (``config.chunking()``).
     При ``enrich=True`` summary и keywords генерируются
-    LLM-доменом enrichment прямо внутри ``pipeline.run()``. При
+    LLM-доменом enrichment прямо внутри ``pipeline.arun()``. При
     ``enrich=False`` — только AST-чанкинг, без LLM-вызовов (LLM-переменные .env
     не требуются).
 
@@ -116,6 +117,8 @@ def run(
     заголовок (``// File: ... / Chunk i/n``) пост-факту — extractors работают с
     чистым кодом, без заголовка.
     """
+    if enrich:
+        require_sync_enrichment_context()
     cc = config.chunking()
     if max_files is None:
         max_files = cc.max_files
@@ -132,26 +135,29 @@ def run(
     print(f"📄 Загружено документов: {len(documents)}")
 
     splitters = {ext: _build_splitter(ext) for ext in SUPPORTED_LANGUAGES}
-    extractors: Tuple = ()
-    if enrich:
-        resolved_llm = llm if llm is not None else build_llm()
-        extractors = _build_extractors(resolved_llm, cc.num_workers, cc.num_keywords)
+    with EnrichmentSession() as session:
+        extractors: Tuple = ()
+        if enrich:
+            resolved_llm = llm if llm is not None else build_llm()
+            session.set_llm(resolved_llm)
+            extractors = _build_extractors(resolved_llm, cc.num_workers, cc.num_keywords)
 
-    all_nodes: List[BaseNode] = []
-    for ext, splitter in splitters.items():
-        docs = [
-            d for d in documents
-            if Path(d.metadata.get("file_path", "")).suffix.lower() == ext
-        ]
-        if not docs:
-            continue
+        all_nodes: List[BaseNode] = []
+        for ext, splitter in splitters.items():
+            docs = [
+                d for d in documents
+                if Path(d.metadata.get("file_path", "")).suffix.lower() == ext
+            ]
+            if not docs:
+                continue
 
-        mode = "AST + enrichment" if enrich else "AST only"
-        print(f"🔧 [{ext}] {mode}: {len(docs)} файлов...")
+            mode = "AST + enrichment" if enrich else "AST only"
+            print(f"🔧 [{ext}] {mode}: {len(docs)} файлов...")
 
-        pipeline = IngestionPipeline(transformations=[splitter, *extractors])
-        nodes = pipeline.run(documents=docs)
-        all_nodes.extend(nodes)
+            pipeline = IngestionPipeline(transformations=[splitter, *extractors])
+            nodes = (session.run(pipeline, documents=docs) if enrich
+                     else pipeline.run(documents=docs))
+            all_nodes.extend(nodes)
 
     _inject_context_headers(all_nodes)
     print(f"✅ Создано чанков: {len(all_nodes)}")

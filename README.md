@@ -294,6 +294,34 @@ The C# sources pipeline initializes enrichment only for the first changed file.
 A common setup failure is cached for that update, preventing repeated endpoint
 preflights for each remaining file; a subsequent update can retry setup.
 
+C# enrichment uses one operation-scoped async loop and SDK connection pool across
+summary, keywords and all files/batches. The public build APIs and CLI stay
+synchronous; sources, legacy `--path`, and AST JSONL all use `pipeline.arun()`
+through this bridge. Pending extraction jobs are cancelled and awaited on failure
+or cancellation, then the SDK pool is closed in its loop before that loop closes.
+No-op updates and `--no-enrich` do not create an enrichment loop or client.
+Query and Markdown do not use this lifecycle.
+
+An existing idle caller loop is preserved. Calling a synchronous enrichment API
+inside a running loop raises a clear operation error before model setup, preflight,
+scanning or storage changes (including legacy reset). This check applies to all
+enriched calls, including a potential no-op; call the sync API from a worker
+thread instead. Plain `--no-enrich` calls can still run in that context.
+For `ast_llamaindex.run(llm=...)`, a fresh LLM's operation-created SDK client is
+closed and cleared after the run. A supplied existing async SDK client or HTTPX
+transport instead requires its caller's open, idle current loop; those resources
+and that loop remain caller-owned and must be closed by the caller.
+While driving a loop, a temporary task factory delegates to its original factory
+and tracks only operation tasks and their descendants using their async context
+and parent task. It is restored after every drive, including failures. Background
+caller tasks and children they create during enrichment are not cancelled.
+Owned coroutines register their current task before entering user code, so even
+an eager caller factory and an explicitly cleared Context retain descendant
+ownership. The caller's actual Context and factory arguments are preserved.
+If teardown also fails during an existing error or cancellation, the original
+exception remains primary and receives notes containing only cleanup phase/type.
+A cleanup failure with no primary exception propagates normally.
+
 Prune requires a complete walk and successful reads/preparation for all active
 roots. Missing/inaccessible roots, nested walk/stat/read/decode failures, skipped
 links and limits are explicit errors, never empty-root observations. A stored

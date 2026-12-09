@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -73,7 +75,23 @@ class OfflineCase(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.dict(os.environ, ENV, clear=True))
-        for target in ("socket.socket.connect", "socket.socket.connect_ex",
+        # Windows asyncio creates a private loopback wakeup socketpair. Permit
+        # only this stdlib primitive; all application network remains forbidden.
+        real_pair, real_connect = socket.socketpair, socket.socket.connect
+        pairing = threading.local()
+        def socketpair(*args, **kwargs):
+            pairing.active = True
+            try:
+                return real_pair(*args, **kwargs)
+            finally:
+                pairing.active = False
+        def connect(sock, address):
+            if getattr(pairing, "active", False) and address[0] == "127.0.0.1":
+                return real_connect(sock, address)
+            raise AssertionError("Real network forbidden")
+        self.stack.enter_context(patch("socket.socketpair", socketpair))
+        self.stack.enter_context(patch("socket.socket.connect", connect))
+        for target in ("socket.socket.connect_ex",
                        "common.embedding.build_embed_model", "common.search.build_embed_model",
                        "docs.scripts.build_index.build_embed_model", "test_code_build.build_enrichment_llm",
                        "test_code_build._ensure_enrichment_llm_alive", "test_root_query.build_query_llm"):
