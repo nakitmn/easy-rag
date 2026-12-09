@@ -20,6 +20,14 @@ from a file name, namespace, type name, or a previous summary. If only imports, 
 declaration headers or delimiters are present, describe that limited evidence and \
 explicitly state that behavior cannot be determined. Do not invent missing code.
 
+Preserve the meaning of data: use source comments together with declared types \
+and expressions to identify what a value represents, its units and any special \
+values. Do not recast a stored quantity as a ratio or interpolation factor unless \
+the source supports that meaning. Distinguish storing or describing data from \
+performing operations: a data carrier or lookup table does not itself execute \
+the behavior its values describe. Prefer a precise, source-supported description \
+over a plausible broader purpose; omit unsupported details, not useful facts.
+
 Source context:
 {context_str}
 
